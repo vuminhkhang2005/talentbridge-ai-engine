@@ -135,6 +135,8 @@ class CvJdPredictResponse(BaseModel):
 
 
 @app.get("/health")
+@app.get("/api/v1/ai/health")
+@app.get("/api/v1/ai-engine/health")
 def health_check():
     if _transformer_head is None and _legacy_model is None:
         load_artifacts()
