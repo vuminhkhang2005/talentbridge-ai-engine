@@ -6,16 +6,21 @@ Serves real-time CV <-> JD semantic matching using End-to-End Fine-tuned Multili
 """
 
 import json
+import math
+import os
+import threading
 import time
+import unicodedata
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Optional
 
 import joblib
 import numpy as np
 import torch
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from model_arch import CvJdBiEncoderNet, extract_struct_features
 from transformer_model import (
@@ -27,19 +32,7 @@ from transformer_model import (
 BASE_DIR = Path(__file__).parent
 MODELS_DIR = BASE_DIR / "models"
 
-app = FastAPI(
-    title="TalentBridge AI Engine (End-to-End Fine-tuned Transformer Bi-Encoder)",
-    description="118.4M-Parameter Multilingual Transformer + Dual-Tower Cross-Interaction Neural Network for CV-JD Matching",
-    version="3.0.0-e2e-transformer",
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
+_load_lock = threading.Lock()
 _subword_encoder = None
 _tf_extractor: Optional[TransformerFeatureExtractor] = None
 _transformer_head: Optional[CvJdBiEncoderHead] = None
@@ -55,72 +48,106 @@ _metrics_cache = {}
 
 def load_artifacts() -> None:
     global _subword_encoder, _tf_extractor, _transformer_head, _legacy_model, _model_meta, _metrics_cache
-    vec_path = MODELS_DIR / "tfidf_svd.joblib"
-    tf_pt_path = MODELS_DIR / "cv_jd_transformer_biencoder.pt"
-    ft_backbone_dir = MODELS_DIR / "transformer_backbone_finetuned"
-    legacy_pt_path = MODELS_DIR / "cv_jd_biencoder.pt"
-    metrics_path = MODELS_DIR / "evaluation_metrics.json"
+    with _load_lock:
+        if _transformer_head is not None or _legacy_model is not None:
+            return
 
-    if vec_path.exists():
-        _subword_encoder = joblib.load(vec_path)
+        vec_path = MODELS_DIR / "tfidf_svd.joblib"
+        tf_pt_path = MODELS_DIR / "cv_jd_transformer_biencoder.pt"
+        ft_backbone_dir = MODELS_DIR / "transformer_backbone_finetuned"
+        legacy_pt_path = MODELS_DIR / "cv_jd_biencoder.pt"
+        metrics_path = MODELS_DIR / "evaluation_metrics.json"
 
-    if tf_pt_path.exists():
-        ckpt = torch.load(tf_pt_path, map_location="cpu", weights_only=False)
-        has_local_weights = (
-            (ft_backbone_dir / "model.safetensors").exists()
-            or (ft_backbone_dir / "pytorch_model.bin").exists()
-        )
-        backbone_source = (
-            str(ft_backbone_dir)
-            if has_local_weights
-            else ckpt.get("transformer_backbone", DEFAULT_TRANSFORMER_BACKBONE)
-        )
-        if _tf_extractor is None or _tf_extractor.model_name != backbone_source:
-            _tf_extractor = TransformerFeatureExtractor(backbone_source)
+        if vec_path.exists():
+            _subword_encoder = joblib.load(vec_path)
 
-        embed_dim = int(ckpt.get("embed_dim", 384))
-        head = CvJdBiEncoderHead(
-            embed_dim=embed_dim,
-            latent_dim=int(ckpt.get("latent_dim", 128)),
-            struct_dim=int(ckpt.get("struct_dim", 6)),
-        )
-        head.load_state_dict(ckpt["state_dict"])
-        head.eval()
-        _transformer_head = head
+        if tf_pt_path.exists():
+            ckpt = torch.load(tf_pt_path, map_location="cpu", weights_only=False)
+            has_local_weights = (
+                (ft_backbone_dir / "model.safetensors").exists()
+                or (ft_backbone_dir / "pytorch_model.bin").exists()
+            )
+            backbone_source = (
+                str(ft_backbone_dir)
+                if has_local_weights
+                else ckpt.get("transformer_backbone", DEFAULT_TRANSFORMER_BACKBONE)
+            )
+            if _tf_extractor is None or _tf_extractor.model_name != backbone_source:
+                _tf_extractor = TransformerFeatureExtractor(backbone_source)
 
-        _model_meta["model_name"] = ckpt.get("model_name", "TalentBridge-Transformer-BiEncoder")
-        _model_meta["model_version"] = ckpt.get("model_version", "3.0.0-e2e-transformer")
-        _model_meta["backbone"] = ckpt.get("transformer_backbone", DEFAULT_TRANSFORMER_BACKBONE)
-        _model_meta["total_params"] = int(ckpt.get("total_params", _tf_extractor.total_params))
-    elif legacy_pt_path.exists():
-        ckpt = torch.load(legacy_pt_path, map_location="cpu", weights_only=False)
-        net = CvJdBiEncoderNet(
-            text_embed_dim=int(ckpt.get("text_embed_dim", 96)),
-            latent_dim=int(ckpt.get("latent_dim", 64)),
-            struct_dim=int(ckpt.get("struct_dim", 6)),
-        )
-        net.load_state_dict(ckpt["state_dict"])
-        net.eval()
-        _legacy_model = net
+            embed_dim = int(ckpt.get("embed_dim", 384))
+            head = CvJdBiEncoderHead(
+                embed_dim=embed_dim,
+                latent_dim=int(ckpt.get("latent_dim", 128)),
+                struct_dim=int(ckpt.get("struct_dim", 6)),
+            )
+            head.load_state_dict(ckpt["state_dict"])
+            head.eval()
+            _transformer_head = head
 
-    if metrics_path.exists():
-        with open(metrics_path, "r", encoding="utf-8") as f:
-            _metrics_cache = json.load(f)
+            _model_meta["model_name"] = ckpt.get("model_name", "TalentBridge-Transformer-BiEncoder")
+            _model_meta["model_version"] = ckpt.get("model_version", "3.0.0-e2e-transformer")
+            _model_meta["backbone"] = ckpt.get("transformer_backbone", DEFAULT_TRANSFORMER_BACKBONE)
+            _model_meta["total_params"] = int(ckpt.get("total_params", _tf_extractor.total_params))
+        elif legacy_pt_path.exists():
+            ckpt = torch.load(legacy_pt_path, map_location="cpu", weights_only=False)
+            net = CvJdBiEncoderNet(
+                text_embed_dim=int(ckpt.get("text_embed_dim", 96)),
+                latent_dim=int(ckpt.get("latent_dim", 64)),
+                struct_dim=int(ckpt.get("struct_dim", 6)),
+            )
+            net.load_state_dict(ckpt["state_dict"])
+            net.eval()
+            _legacy_model = net
+
+        if metrics_path.exists():
+            with open(metrics_path, "r", encoding="utf-8") as f:
+                _metrics_cache = json.load(f)
 
 
-@app.on_event("startup")
-def on_startup() -> None:
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
     load_artifacts()
+    yield
+
+
+app = FastAPI(
+    title="TalentBridge AI Engine (End-to-End Fine-tuned Transformer Bi-Encoder)",
+    description="118.4M-Parameter Multilingual Transformer + Dual-Tower Cross-Interaction Neural Network for CV-JD Matching",
+    version="3.0.0-e2e-transformer",
+    lifespan=lifespan,
+)
+
+_allowed_origins_raw = os.getenv("AI_ALLOWED_ORIGINS", "*").strip()
+_allowed_origins = (
+    ["*"]
+    if _allowed_origins_raw == "*"
+    else [o.strip() for o in _allowed_origins_raw.split(",") if o.strip()]
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_allowed_origins,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 class CvJdPredictRequest(BaseModel):
-    cv_text: str = Field(..., description="Full extracted text from candidate CV")
-    jd_text: str = Field(..., description="Full text of the Job Description")
-    cv_skills: List[str] = Field(default_factory=list)
-    jd_required_skills: List[str] = Field(default_factory=list)
-    jd_optional_skills: List[str] = Field(default_factory=list)
-    cv_years: float = Field(default=0.0)
-    jd_required_years: float = Field(default=0.0)
+    cv_text: str = Field(..., max_length=120_000, description="Full extracted text from candidate CV")
+    jd_text: str = Field(..., max_length=120_000, description="Full text of the Job Description")
+    cv_skills: List[str] = Field(default_factory=list, max_length=200)
+    jd_required_skills: List[str] = Field(default_factory=list, max_length=200)
+    jd_optional_skills: List[str] = Field(default_factory=list, max_length=200)
+    cv_years: float = Field(default=0.0, ge=0.0, le=60.0)
+    jd_required_years: float = Field(default=0.0, ge=0.0, le=60.0)
+
+    @field_validator("cv_years", "jd_required_years")
+    @classmethod
+    def _ensure_finite_years(cls, v: float) -> float:
+        if not math.isfinite(v):
+            raise ValueError("Years of experience must be a finite number")
+        return v
 
 
 class CvJdPredictResponse(BaseModel):
@@ -165,10 +192,12 @@ def predict_match(req: CvJdPredictRequest):
         load_artifacts()
 
     t0 = time.perf_counter()
+    cv_text_nfc = unicodedata.normalize("NFC", req.cv_text or "")
+    jd_text_nfc = unicodedata.normalize("NFC", req.jd_text or "")
 
     struct_vec = extract_struct_features(
-        req.cv_text,
-        req.jd_text,
+        cv_text_nfc,
+        jd_text_nfc,
         req.cv_skills,
         req.jd_required_skills,
         req.jd_optional_skills,
@@ -177,12 +206,12 @@ def predict_match(req: CvJdPredictRequest):
     ).reshape(1, -1)
 
     if _transformer_head is not None and _tf_extractor is not None:
-        cv_tf = _tf_extractor.encode_texts([req.cv_text], batch_size=1, max_length=256)
-        jd_tf = _tf_extractor.encode_texts([req.jd_text], batch_size=1, max_length=256)
+        cv_tf = _tf_extractor.encode_texts([cv_text_nfc], batch_size=1, max_length=256)
+        jd_tf = _tf_extractor.encode_texts([jd_text_nfc], batch_size=1, max_length=256)
 
         if _transformer_head.embed_dim > cv_tf.shape[1] and _subword_encoder is not None:
-            cv_svd = _subword_encoder.transform([req.cv_text]).astype(np.float32)
-            jd_svd = _subword_encoder.transform([req.jd_text]).astype(np.float32)
+            cv_svd = _subword_encoder.transform([cv_text_nfc]).astype(np.float32)
+            jd_svd = _subword_encoder.transform([jd_text_nfc]).astype(np.float32)
             cv_in = np.hstack([cv_tf, cv_svd]).astype(np.float32)
             jd_in = np.hstack([jd_tf, jd_svd]).astype(np.float32)
         else:
@@ -200,9 +229,9 @@ def predict_match(req: CvJdPredictRequest):
             exp_raw = float(out["experience"].item()) * 100.0
             kw_raw = float(out["keyword"].item()) * 100.0
             cos_sim = float(out["cosine_similarity"].item())
-    else:
-        cv_vec = _subword_encoder.transform([req.cv_text]).astype(np.float32)
-        jd_vec = _subword_encoder.transform([req.jd_text]).astype(np.float32)
+    elif _legacy_model is not None and _subword_encoder is not None:
+        cv_vec = _subword_encoder.transform([cv_text_nfc]).astype(np.float32)
+        jd_vec = _subword_encoder.transform([jd_text_nfc]).astype(np.float32)
         with torch.no_grad():
             out = _legacy_model(
                 torch.from_numpy(cv_vec),
@@ -214,6 +243,11 @@ def predict_match(req: CvJdPredictRequest):
             exp_raw = float(out["experience"].item()) * 100.0
             kw_raw = float(out["keyword"].item()) * 100.0
             cos_sim = float(out["cosine_similarity"].item())
+    else:
+        raise HTTPException(
+            status_code=503,
+            detail="AI Engine model artifacts are not loaded yet. Please retry shortly.",
+        )
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 

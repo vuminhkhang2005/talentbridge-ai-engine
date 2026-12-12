@@ -14,6 +14,7 @@ Architecture:
 """
 
 import re
+import unicodedata
 from typing import Dict, List
 
 import numpy as np
@@ -25,7 +26,8 @@ import torch.nn.functional as F
 def _skill_in_cv(skill: str, cv_set: set, cv_lower: str) -> bool:
     if skill in cv_set:
         return True
-    pattern = r"(?<![a-z0-9])" + re.escape(skill) + r"(?![a-z0-9])"
+    # Boundary excludes ASCII & Vietnamese diacritic word chars; also avoid matching "c" inside "c++" / "c#"
+    pattern = r"(?<![a-z0-9\u00c0-\u1ef9])" + re.escape(skill) + r"(?![a-z0-9\u00c0-\u1ef9+#])"
     return bool(re.search(pattern, cv_lower))
 
 
@@ -47,29 +49,39 @@ def extract_struct_features(
       4: experience surplus/deficit normalized
       5: lexical token overlap ratio
     """
-    cv_lower = cv_text.lower()
-    cv_set = {s.strip().lower() for s in cv_skills if s.strip()}
-    req_set = {s.strip().lower() for s in jd_req_skills if s.strip()}
-    opt_set = {s.strip().lower() for s in jd_opt_skills if s.strip()}
+    cv_nfc = unicodedata.normalize("NFC", cv_text or "")
+    jd_nfc = unicodedata.normalize("NFC", jd_text or "")
+    cv_lower = cv_nfc.lower()
+    cv_set = {unicodedata.normalize("NFC", s.strip()).lower() for s in cv_skills if s and s.strip()}
+    req_set = {unicodedata.normalize("NFC", s.strip()).lower() for s in jd_req_skills if s and s.strip()}
+    opt_set = {unicodedata.normalize("NFC", s.strip()).lower() for s in jd_opt_skills if s and s.strip()}
 
     matched_req = sum(1 for s in req_set if _skill_in_cv(s, cv_set, cv_lower))
     matched_opt = sum(1 for s in opt_set if _skill_in_cv(s, cv_set, cv_lower))
 
-    req_cov = matched_req / max(1, len(req_set))
-    opt_cov = matched_opt / max(1, len(opt_set)) if opt_set else req_cov
+    cv_tokens = set(re.findall(r"[a-zA-ZÀ-ỹ0-9+#.]{2,}", cv_lower))
+    jd_tokens = set(re.findall(r"[a-zA-ZÀ-ỹ0-9+#.]{2,}", jd_nfc.lower()))
+    raw_lex = len(cv_tokens & jd_tokens) / max(1, len(jd_tokens))
+
+    if req_set:
+        req_cov = matched_req / len(req_set)
+    elif opt_set:
+        req_cov = matched_opt / len(opt_set)
+    else:
+        req_cov = min(1.0, raw_lex * 2.2)
+
+    opt_cov = matched_opt / len(opt_set) if opt_set else req_cov
     # Reward having rich domain skills instead of penalizing CVs with many skills
-    skill_richness = min(1.0, (matched_req + matched_opt + min(3, len(cv_set)) * 0.25) / max(1, len(req_set)))
+    denom = max(1, len(req_set) if req_set else len(opt_set))
+    skill_richness = min(1.0, (matched_req + matched_opt + min(3, len(cv_set)) * 0.25) / denom) if (req_set or opt_set) else min(1.0, max(req_cov, len(cv_set) * 0.15))
 
     if jd_req_years <= 0:
         exp_ratio = 0.95
         exp_diff_norm = 0.85
     else:
-        exp_ratio = min(1.0, cv_years / jd_req_years)
-        exp_diff_norm = max(0.0, min(1.0, (cv_years - jd_req_years + 4.0) / 8.0))
+        exp_ratio = min(1.0, max(0.0, cv_years) / jd_req_years)
+        exp_diff_norm = max(0.0, min(1.0, (max(0.0, cv_years) - jd_req_years + 4.0) / 8.0))
 
-    cv_tokens = set(re.findall(r"[a-zA-ZÀ-ỹ0-9+#.]{2,}", cv_lower))
-    jd_tokens = set(re.findall(r"[a-zA-ZÀ-ỹ0-9+#.]{2,}", jd_text.lower()))
-    raw_lex = len(cv_tokens & jd_tokens) / max(1, len(jd_tokens))
     # Cross-lingual floor: if CV is English and JD is Vietnamese, rely on skill coverage
     lexical_overlap = max(raw_lex * 1.5, req_cov * 0.85)
 
